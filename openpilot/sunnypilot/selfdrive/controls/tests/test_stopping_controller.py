@@ -83,10 +83,22 @@ class TestEndOfStop:
   def test_normal_end_is_not_capped(self):
     sc = StoppingController(-2.0)
     car = cs(4.0)
-    _, out = sc.update(PID, PID, car, -0.5, -0.5, -0.5, LIMITS, has_lead=True, lead_d=4.5, lead_v=0.0)
+    _, out = sc.update(PID, PID, car, -0.5, -0.5, -0.5, LIMITS, has_lead=True, lead_d=4.0, lead_v=0.0)
     for _ in range(100):
-      _, out = sc.update(PID, PID, car, -0.10, out, -0.10, LIMITS, has_lead=True, lead_d=4.5, lead_v=0.0)
+      _, out = sc.update(PID, PID, car, -0.10, out, -0.10, LIMITS, has_lead=True, lead_d=4.0, lead_v=0.0)
     assert abs(out - blend(sc, 4.0)) < 1e-6
+
+  def test_end_keeps_the_decel_that_ends_at_the_gap(self):
+    sc = StoppingController(-2.0)
+    car = cs(4.0)
+    _, out = sc.update(PID, PID, car, -0.6, -0.6, -0.6, LIMITS, has_lead=True, lead_d=5.0, lead_v=0.0)
+    for _ in range(100):
+      _, out = sc.update(PID, PID, car, -0.6, out, -0.6, LIMITS, has_lead=True, lead_d=5.0, lead_v=0.0)
+    need = (4.0 / 3.6) ** 2 / (2.0 * (5.0 - StoppingController.END_GAP_AIM))
+    assert abs(out - -need) < 1e-6  # lighter than the plan and the line: ends at the gap
+    for _ in range(100):  # a lot of room: never lighter than END_GAP_B_MIN (keeps the crawl short)
+      _, out = sc.update(PID, PID, car, -0.6, out, -0.6, LIMITS, has_lead=True, lead_d=9.0, lead_v=0.0)
+    assert abs(out - -StoppingController.END_GAP_B_MIN) < 1e-6
 
   def test_entry_is_rate_limited(self):
     sc = StoppingController(-2.0)

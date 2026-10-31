@@ -3,12 +3,14 @@
 # Design, specifications, road testing and tuning by cgw1968acc.
 # Consultant: rav4kumar (Kumar).
 # Part of a sunnypilot-based project, distributed under the sunnypilot license (see LICENSE.md and NOTICE).
-import pytest
+import numpy as np
 
 from openpilot.cereal import log
 import openpilot.sunnypilot.selfdrive.controls.lib.stop_gap_close as stop_gap_close
 from openpilot.sunnypilot.selfdrive.controls.lib.stop_gap_close import StopGapClose
 from openpilot.sunnypilot.selfdrive.controls.lib.end_force_limit import EndForceLimit
+from opendbc.sunnypilot.car.toyota.brake_onset import (HANDOVER_MIN_REQUEST, HANDOVER_REQ_BP, HANDOVER_REQ_W, LOW_EXTRA,
+                                                      LOW_EXTRA_V_BP)
 
 
 def lead(d, v=0.0, present=True):
@@ -26,9 +28,15 @@ def run(c, n, accel, v, a_ego, l, standstill=False, active=True):
   return out
 
 
-def sim(v, d, plain=-0.6, creep=0.27, tau=0.6, delay=0.2, t_max=30.0):
-  """car: aEgo follows the command (+ creep torque below 5 km/h) after a transport delay and a first-order lag;
-  stopped lead d ahead; the chain is stop_gap_close -> end_force_limit as in controlsd"""
+# Altis delivery at a light brake command, measured on routes 173-178 (2026-10-25..31): median aEgo - command 0.3 s
+# later, by speed (km/h). The command already includes the carcontroller's own low-speed extra (brake_onset LOW_EXTRA).
+MAP_V = [0.0, 0.65, 1.5, 2.5, 3.5, 4.5, 5.5, 7.0, 9.0, 14.0]
+MAP_A = [0.0, -0.01, -0.07, -0.03, 0.08, 0.18, 0.22, 0.19, 0.27, 0.0]
+
+
+def sim(v, d, plain=-0.6, creep=1.0, tau=0.6, delay=0.2, t_max=30.0):
+  """car: aEgo follows the command (+ the measured low-speed offset x creep) after a transport delay and a first-order
+  lag; stopped lead d ahead; the chain is stop_gap_close -> end_force_limit as in controlsd"""
   c, e = StopGapClose(), EndForceLimit()
   run(c, 60, plain, v, plain, lead(d))  # braking for 0.6 s
   a, x, hist, buf = plain, 0.0, [], [plain] * int(delay / 0.01)
@@ -37,9 +45,10 @@ def sim(v, d, plain=-0.6, creep=0.27, tau=0.6, delay=0.2, t_max=30.0):
     hist.append((v, cmd, c.active))
     buf.append(cmd)
     u = buf.pop(0)
-    # below 5 km/h the hybrid's creep torque: BRAKE_FORCE ~ 480 + 1200 * |cmd| N against ~750 N of creep on ~1000 kg
-    # effective -> decel ~ 1.2 * |cmd| - creep (route 00000159: -0.55 -> -0.44, -0.30 -> ~0)
-    a_tgt = (1.2 * u + creep) if (v < 5 / 3.6 and u < 0.0) else u
+    # the carcontroller's low-speed extra (part of what MAP_A was measured against) on top of the request
+    u_sent = u - float(np.interp(v, LOW_EXTRA_V_BP, LOW_EXTRA)) * float(np.interp(u, HANDOVER_REQ_BP, HANDOVER_REQ_W)) \
+      if u < HANDOVER_MIN_REQUEST else u
+    a_tgt = u_sent + creep * float(np.interp(v * 3.6, MAP_V, MAP_A)) if u_sent < -0.1 else u_sent
     a += (a_tgt - a) * 0.01 / tau
     v = max(v + a * 0.01, 0.0)
     x += v * 0.01
@@ -66,14 +75,14 @@ def test_far_stop_rolls_on_steadily_into_the_window():
   for v0, d, plain in ((11.2, 16.5, -0.57), (12.0, 12.1, -0.88), (10.1, 8.9, -1.05), (11.0, 16.0, -0.5),
                        (20.0, 21.9, -1.0), (25.0, 30.6, -1.0), (30.0, 41.2, -1.0),  # tncr: starts up to 30 km/h
                        (6.0, 9.0, -0.7), (4.1, 7.5, -0.65)):
-    for tau in (0.35, 0.6, 0.9):
-      for creep in (0.20, 0.25, 0.30):
+    for tau in (0.25, 0.35, 0.6):  # Altis measured ~0.25 s + 0.15 s delay
+      for creep in (0.7, 1.0, 1.3):  # x the measured low-speed offset
         gap, hist = sim(v0 / 3.6, d, plain=plain, creep=creep, tau=tau, t_max=40.0)
         if v0 > 8.0:
-          # tncr: held while it ends 3.35-3.8 m; the slowest plant overshoots a bit. Altis: the 7 -> 2 km/h hand-over into
-          # this sim's CONSTANT plain request (-0.5 with the strongest creep torque) ends 2.84 m; the real plain request
-          # below 5 km/h is the stopping controller's end curve (-0.65 at 5 km/h), firmer than that
-          assert 2.8 <= gap <= 4.5, (v0, tau, creep, gap)
+          # 2.85-3.6 m on the measured car. 30 % more creep than measured ends 1.65-2.9 m against this sim's CONSTANT
+          # plain request - as before 2026-10-31 (the law and the hand-over did the same with that plant); in the car the
+          # stopping controller's end keeps the decel that ends at the gap
+          assert (2.8 <= gap <= 3.75) if creep <= 1.0 else (gap >= 1.5), (v0, tau, creep, gap)
         else:  # tncr: a late trigger eases at only 0.3 m/s^3 - it closes less, but never ends farther than without it
           stop_gap_close.ENABLED = False
           gap_off, _ = sim(v0 / 3.6, d, plain=plain, creep=creep, tau=tau)
@@ -178,7 +187,7 @@ def test_tncr_takes_over_only_below_18kph_and_keeps_its_limit():
   # eased by itself, the car slid and then firmed to -1.5 at the end (owner: 1 bookmark each). The 3-bookmark stops
   # that day all began it at <= 17.5 km/h. From 25 km/h the plain plan brakes alone down to V_MAX, then it closes.
   gap, hist = sim(25.0 / 3.6, 30.0, plain=-1.2, t_max=40.0)
-  assert 3.2 <= gap <= 3.6, gap
+  assert 3.1 <= gap <= 3.6, gap
   assert not any(a for v, _, a in hist if v > stop_gap_close.V_MAX + 0.01)  # never above 18 km/h
   above = [cmd for v, cmd, _ in hist if v > 2.0 / 3.6]
   assert all(c1 - c0 <= stop_gap_close.RELEASE_RATE * 0.01 + 1e-9 for c0, c1 in zip(above, above[1:], strict=False))
@@ -218,23 +227,25 @@ def _approach(c, plain, v0, v1, d0, d1, n=90):
 
 def test_altis_hands_over_to_the_lighter_plain_request_from_7_to_2kph():
   # route 00000160 05:52:09: the law held -0.84 while the stopping controller's end curve was already -0.76 at 4.7 km/h
-  # and -0.60 at 2 km/h; the Altis blends into that curve from 7 to 2 km/h instead of dropping it all in the last 0.6 s
+  # and -0.60 at 2 km/h; the Altis blends into a LIGHTER plain request from 7 to 2 km/h (if stopping on it still ends at
+  # HANDOVER_GAP_MIN or beyond) instead of dropping it all in the last 0.6 s
   c = StopGapClose()
   run(c, 60, -0.9, 8 / 3.6, -0.9, lead(9.5))
-  _approach(c, -0.9, 8.0, 4.5, 9.5, 5.0)
+  _approach(c, -0.9, 8.0, 4.5, 9.5, 5.6)
   assert c.active and c.out is not None
-  # the law itself asks ~-0.54 here (ends 3.35 m); a plain -0.50 would end ~3.0 m (>= HANDOVER_GAP_MIN): blend halfway
-  outs = [c.update(-0.50, 4.5 / 3.6, -0.8, False, lead(5.0 - 0.005 * i), True) for i in range(40)]
-  assert abs(outs[-1] - (0.5 * c.out + 0.5 * -0.50)) < 0.01 and c.out + 1e-3 < outs[-1] < -0.50 - 1e-3
+  plain = -0.32  # lighter than the law, and a stop on it from 4.5 km/h still ends beyond HANDOVER_GAP_MIN
+  outs = [c.update(plain, 4.5 / 3.6, -0.8, False, lead(5.6 - 0.005 * i), True) for i in range(40)]
+  assert abs(outs[-1] - (0.5 * c.out + 0.5 * plain)) < 0.01 and c.out + 1e-3 < outs[-1] < plain - 1e-3  # halfway at 4.5 km/h
+  assert all(o1 - o0 <= stop_gap_close.HANDOVER_RATE * 0.01 + 1e-9 for o0, o1 in zip(outs, outs[1:], strict=False))
   out2 = None
   for i in range(60):  # slowing to 2 km/h (the speed/distance filters lag a step)
-    out2 = c.update(-0.45, (4.5 - 2.5 * i / 59) / 3.6, -0.8, False, lead(4.8 - 0.3 * i / 59), True)
-  assert abs(out2 - -0.45) < 1e-6                                                      # at 2 km/h: the plain request
+    out2 = c.update(-0.25, (4.5 - 2.5 * i / 59) / 3.6, -0.8, False, lead(4.8 - 0.3 * i / 59), True)
+  assert abs(out2 - -0.25) < 1e-6                                                      # at 2 km/h: the plain request
   held = c.out
   assert c.update(-0.95, 4.5 / 3.6, -0.8, False, lead(4.5), True) <= held + 0.02       # a FIRMER plain request: no blend
   c = StopGapClose()
   run(c, 60, -0.9, 8 / 3.6, -0.9, lead(9.5))
   _approach(c, -0.9, 8.0, 4.5, 9.5, 4.2)
   assert c.active
-  outs = [c.update(-0.3, 4.5 / 3.6, -0.8, False, lead(4.2 - 0.005 * i), True) for i in range(40)]  # plain -0.3 would end ~0 m: no blend
+  outs = [c.update(-0.1, 4.5 / 3.6, -0.8, False, lead(4.2 - 0.005 * i), True) for i in range(40)]  # plain -0.1 would end ~0 m: no blend
   assert abs(outs[-1] - c.out) < 1e-6

@@ -148,10 +148,18 @@ class StoppingController:
   # 9.9 m, the plan released, rolled, stopped again at 6.2 m). room = lead gap + the lead's own stop at END_NEED_LEAD_B
   # - END_NEED_GAP; need = v^2 / 2 room; the line is never firmer than END_NEED_K * need (the plan still is, as
   # before). Faded in over END_NEED_FADE of room, so a normal end (room <= 1.5 m at the line) is unchanged.
-  END_NEED_K = 2.0
+  END_NEED_K = 1.0  # 2.0 -> 1.0 2026-10-31 (09:02: at 2.0 the line still held -0.67 where the room needed -0.46)
   END_NEED_GAP = 3.5  # m
   END_NEED_LEAD_B = 1.0  # m/s^2
   END_NEED_FADE = [1.5, 2.5]  # m of room
+  # Below END_V_HI the end keeps the decel that ends at the gap (owner 2026-10-31/11-01: far stops 3-3.5 m, the end
+  # continues the force the mid phase chose, <= ~3 s below 3 km/h, never slow down and speed up again):
+  # need = v^2 / 2(lead gap + lead's own stop - END_GAP_AIM). Lighter only - where the plan or the line would end
+  # short, never firmer; at least END_GAP_B_MIN, and below 2 km/h at least the linear taper to -END_LO at 0 (owner's
+  # end-force rule). Faded in from 5 to 4.5 km/h.
+  END_GAP_AIM = 3.35  # m
+  END_GAP_B_MIN = 0.25  # m/s^2
+  END_GAP_V = [4.5 / 3.6, 5.0 / 3.6]  # m/s
 
   # Leaving the standstill hold (driver 2026-10-04, route 000000fa 14:43:32: "the brake release at launch is a jerk, as
   # if let go suddenly; make it linear and slow"). There the request went from the -2.0 hold (3960 N) to +0.7 in 0.5 s
@@ -248,6 +256,12 @@ class StoppingController:
       w = float(np.interp(room, self.END_NEED_FADE, [0.0, 1.0]))
       line += w * (max(line, -self.END_NEED_K * need) - line)
     target = min(a_target, line)  # the firmer of the plan and the line
+    w = float(np.interp(v_ego, self.END_GAP_V, [1.0, 0.0]))
+    if has_lead and lead_d is not None and lead_v is not None and w > 0.0:
+      room = lead_d + max(lead_v, 0.0) ** 2 / (2.0 * self.END_NEED_LEAD_B) - self.END_GAP_AIM
+      need = v_ego ** 2 / (2.0 * max(room, 0.3))
+      b_min = float(np.interp(v_ego, [0.0, 2.0 / 3.6], [-self.END_LO, self.END_GAP_B_MIN]))
+      target += w * (max(target, -max(need, b_min)) - target)
     if not has_lead and v_ego < self.END_V_HI and target < line:
       # no lead: the line is also the ceiling here, reached gently
       return float(min(line, prev_accel + self.END_CAP_RATE * DT_CTRL))
