@@ -34,21 +34,35 @@ MAP_V = [0.0, 0.65, 1.5, 2.5, 3.5, 4.5, 5.5, 7.0, 9.0, 14.0]
 MAP_A = [0.0, -0.01, -0.07, -0.03, 0.08, 0.18, 0.22, 0.19, 0.27, 0.0]
 
 
-def sim(v, d, plain=-0.6, creep=1.0, tau=0.6, delay=0.2, t_max=30.0):
+def came_down(c, v=12 / 3.6):
+  """the car came down from a higher speed (not a creep-speed stop): 3 s at v, not engaged"""
+  run(c, 300, 0.0, v, 0.0, lead(30.0), active=False)
+
+
+def sim(v, d, plain=-0.6, creep=1.0, tau=0.6, delay=0.2, t_max=30.0, cut=None):
   """car: aEgo follows the command (+ the measured low-speed offset x creep) after a transport delay and a first-order
-  lag; stopped lead d ahead; the chain is stop_gap_close -> end_force_limit as in controlsd"""
+  lag; stopped lead d ahead; the chain is stop_gap_close -> end_force_limit as in controlsd. cut = (threshold at 6 km/h,
+  extra decel): the creep cut of route 17a - below 7 km/h a request firmer than the threshold (0.18 at <= 4.5 km/h)
+  makes the car decelerate that much more after 0.3 s; None = a stop braked down from 12 km/h (no creep-speed stop)"""
   c, e = StopGapClose(), EndForceLimit()
+  if cut is None:
+    came_down(c)
   run(c, 60, plain, v, plain, lead(d))  # braking for 0.6 s
-  a, x, hist, buf = plain, 0.0, [], [plain] * int(delay / 0.01)
+  a, x, hist, buf, lat = plain, 0.0, [], [plain] * int(delay / 0.01), 0.0
   for _ in range(int(t_max / 0.01)):
     cmd = e.update(c.update(plain, v, a, False, lead(d - x), True), v, False, True, a)
-    hist.append((v, cmd, c.active))
+    hist.append((v, cmd, c.active, c.committed))
     buf.append(cmd)
     u = buf.pop(0)
     # the carcontroller's low-speed extra (part of what MAP_A was measured against) on top of the request
     u_sent = u - float(np.interp(v, LOW_EXTRA_V_BP, LOW_EXTRA)) * float(np.interp(u, HANDOVER_REQ_BP, HANDOVER_REQ_W)) \
       if u < HANDOVER_MIN_REQUEST else u
     a_tgt = u_sent + creep * float(np.interp(v * 3.6, MAP_V, MAP_A)) if u_sent < -0.1 else u_sent
+    if cut is not None:
+      on = u_sent < -float(np.interp(v * 3.6, [4.5, 6.0], [0.18, cut[0]])) and v * 3.6 < 7.0
+      lat = min(lat + 0.01 / 0.3, 1.0) if on else max(lat - 0.01 / 0.3, 0.0)
+      w = lat * float(np.interp(v * 3.6, [5.5, 7.0], [1.0, 0.0])) * float(np.interp(u_sent, [-0.6, -0.4], [0.0, 1.0]))
+      a_tgt = (1.0 - w) * a_tgt + w * (u_sent - cut[1])
     a += (a_tgt - a) * 0.01 / tau
     v = max(v + a * 0.01, 0.0)
     x += v * 0.01
@@ -85,13 +99,13 @@ def test_far_stop_rolls_on_steadily_into_the_window():
           assert (2.8 <= gap <= 3.75) if creep <= 1.0 else (gap >= 1.5), (v0, tau, creep, gap)
         else:  # tncr: a late trigger eases at only 0.3 m/s^3 - it closes less, but never ends farther than without it
           stop_gap_close.ENABLED = False
-          gap_off, _ = sim(v0 / 3.6, d, plain=plain, creep=creep, tau=tau)
+          gap_off, _ = sim(v0 / 3.6, d, plain=plain, creep=creep, tau=tau)  # (a late trigger after coming down)
           stop_gap_close.ENABLED = True
           assert 3.0 <= gap <= gap_off + 0.05, (v0, tau, creep, gap, gap_off)
         assert len(hist) < (1200 if v0 <= 12.0 and v0 > 8.0 else 1700), (v0, tau, creep)  # it does stop (no endless crawl; tncr's slow
         # ease makes a 6 km/h late trigger with the strongest creep torque take up to ~15 s at the -0.34 end)
         lo, rise = 99.0, 0.0
-        for v, _, _ in hist:  # fast-slow-fast: how much the speed rises again after a dip
+        for v, *_ in hist:  # fast-slow-fast: how much the speed rises again after a dip
           lo = min(lo, v)
           rise = max(rise, v - lo)
         # tncr: a late (4-6 km/h) trigger with the strongest creep crawls ~0.9 km/h to the point and may drift up
@@ -99,11 +113,43 @@ def test_far_stop_rolls_on_steadily_into_the_window():
         assert rise < (0.15 if v0 > 8.0 else 0.2) / 3.6, (v0, tau, creep, rise * 3.6)
 
 
+def test_creep_speed_stop_brakes_once_at_the_right_point():
+  # route 0000017a 14:05:19 / 14:05:51 (owner bookmark 1): engaged at ~6 km/h 8.4-9.8 m behind a stopped lead, -0.25 was
+  # turned into -0.45..-0.6 by the creep cut and the car stopped 5.9 m out. Now it waits (holding the speed) and brakes
+  # once, at the point where the light brake ends at the target - for a creep cut of 0.15-0.35 and a threshold 0.20-0.26
+  for v0, d in ((5.9, 8.4), (6.2, 9.8), (5.0, 7.0)):
+    for cut in ((0.20, 0.15), (0.23, 0.25), (0.26, 0.35), (0.20, 0.35), (0.26, 0.15)):
+      for tau in (0.25, 0.35):
+        gap, hist = sim(v0 / 3.6, d, plain=-0.3, tau=tau, cut=cut)
+        assert 2.75 <= gap <= 3.5, (v0, d, cut, tau, gap)  # (no Toyota carcontroller here: ~0.2 m short of the C3X sim)
+        lo, rise, crawl, braked = 99.0, 0.0, 0.0, False
+        for v, cmd, _, committed in hist:
+          lo = min(lo, v)
+          rise = max(rise, v - lo)
+          crawl += 0.01 if v < 3.0 / 3.6 else 0.0
+          braked = braked or (committed and cmd <= -0.2)
+          if braked and v > 0.0:  # once it brakes it stays braked to the stop (no release into creep)
+            assert cmd <= -0.2, (v0, d, cut, tau, v * 3.6, cmd)
+          assert cmd >= -0.85, (v0, d, cut, tau, v * 3.6, cmd)  # no hard bite
+        assert rise < 0.15 / 3.6, (v0, d, cut, tau, rise * 3.6)  # never speeds up again
+        assert crawl < 3.0, (v0, d, cut, tau, crawl)
+
+
+def test_creep_speed_stop_only_when_the_car_did_not_come_down_from_speed():
+  c = StopGapClose()
+  run(c, 300, -0.3, 6 / 3.6, -0.3, lead(9.0))
+  assert c.active and c.creep_stop
+  c = StopGapClose()
+  came_down(c)
+  run(c, 300, -0.3, 6 / 3.6, -0.3, lead(9.0))
+  assert not c.creep_stop
+
+
 def test_end_is_minus_030_at_zero():  # Altis -0.30 (tncr / Corolla Cross -0.34)
   for creep in (0.20, 0.30):
     _, hist = sim(6 / 3.6, 9.0, plain=-0.7, creep=creep)
     assert -0.305 <= hist[-1][1] <= -0.28
-    below = [cmd for v, cmd, _ in hist if v < 2.0 / 3.6]
+    below = [cmd for v, cmd, *_ in hist if v < 2.0 / 3.6]
     assert min(below) >= -0.8
 
 
@@ -148,7 +194,7 @@ def test_tncr_eases_slowly_and_never_coasts():
   # route 00000069 00:40:20.7: -1.05 at 10 km/h, 8.9 m. f908530 eased -1.06 -> -0.58 in 0.4 s; now at most 0.3 m/s^3
   for tau in (0.35, 0.6, 0.9):
     _, hist = sim(10.1 / 3.6, 8.9, plain=-1.05, tau=tau)
-    above = [(v, cmd) for v, cmd, _ in hist if v > 2.0 / 3.6]
+    above = [(v, cmd) for v, cmd, *_ in hist if v > 2.0 / 3.6]
     for (_, c0), (_, c1) in zip(above, above[1:], strict=False):
       assert c1 - c0 <= stop_gap_close.RELEASE_RATE * 0.01 + 1e-9
     assert min(cmd for _, cmd in above) <= -0.3 and max(cmd for _, cmd in above) <= -0.3 + 1e-9  # no coast above 2 km/h
@@ -188,10 +234,10 @@ def test_tncr_takes_over_only_below_18kph_and_keeps_its_limit():
   # that day all began it at <= 17.5 km/h. From 25 km/h the plain plan brakes alone down to V_MAX, then it closes.
   gap, hist = sim(25.0 / 3.6, 30.0, plain=-1.2, t_max=40.0)
   assert 3.1 <= gap <= 3.6, gap
-  assert not any(a for v, _, a in hist if v > stop_gap_close.V_MAX + 0.01)  # never above 18 km/h
-  above = [cmd for v, cmd, _ in hist if v > 2.0 / 3.6]
+  assert not any(a for v, _, a, _ in hist if v > stop_gap_close.V_MAX + 0.01)  # never above 18 km/h
+  above = [cmd for v, cmd, *_ in hist if v > 2.0 / 3.6]
   assert all(c1 - c0 <= stop_gap_close.RELEASE_RATE * 0.01 + 1e-9 for c0, c1 in zip(above, above[1:], strict=False))
-  assert all(a for v, _, a in hist if 3 / 3.6 < v < 17 / 3.6)             # never handed back mid-stop
+  assert all(a for v, _, a, _ in hist if 3 / 3.6 < v < 17 / 3.6)             # never handed back mid-stop
 
 
 def test_tncr_cut_in_firms_light_first_then_linear():

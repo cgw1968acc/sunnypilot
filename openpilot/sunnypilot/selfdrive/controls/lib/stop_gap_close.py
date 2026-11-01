@@ -9,6 +9,8 @@ Copyright (c) 2021-, Haibin Wen, sunnypilot, and a number of other contributors.
 This file is part of sunnypilot and is licensed under the MIT License.
 See the LICENSE.md file in the root directory for more details.
 """
+from collections import deque
+
 import numpy as np
 
 from openpilot.common.realtime import DT_CTRL
@@ -123,6 +125,40 @@ HANDOVER_GAP_MIN = GAP_TARGET - TAPER_ROLL  # m: the plain request must still en
                                             # would make the guard fire on every normal end (replay of 00000160 05:52:08.3)
 HANDOVER_RATE = 2.0        # m/s^3: the hand-over blend may get lighter this fast (it used to step ~0.1 in one frame when the
                            # guard released it, 2026-10-31 sim of 00000174 11:44)
+# Altis creep-speed stops (tnpb3 2026-11-01, route 0000017a 14:05:19 / 14:05:51, owner bookmark 1: engaged at ~6 km/h
+# 8.4-9.8 m behind a stopped lead, request -0.25, stopped 5.9 m out). Below ~6-7 km/h the hybrid does not grade a light
+# brake: a request lighter than ~-0.18 keeps creeping (aEgo -0.02..+0.1), anything firmer cuts creep and adds friction
+# so the car decelerates ~0.4-0.6 (-0.20 -> -0.39..-0.42, -0.25 -> -0.43..-0.51, -0.30 -> -0.40..-0.57 at 1-5 km/h,
+# routes 176-17a). The stop distance is then set by WHEN the brake comes on, not by how much is asked, and a decel
+# that would end too far can no longer be eased (easing lets the creep torque push the car on again: 14:20:15, -0.28
+# at 1 km/h -> +0.35, rolled 3.0 -> 2.5 m). So on a creep-speed stop (taken over below LOW_V without having come down
+# from a higher speed) the law, below WAIT_V, waits at the firmest request that only holds the speed (aEgo feedback;
+# that request is learned: still speeding up -> a little firmer, the brake coming on -> step back) until braking now -
+# at the decel this car really delivers to a light brake there (b_low, learned from the stops before) after LOW_LAT_T
+# - ends at the target; then it brakes and stays braked (>= B_FLOOR) to the stop, firming beyond the light brake only
+# when the raw speed and distance need clearly more (COMMIT_MARGIN). Speed only falls; one decel. A stop braked down
+# from a higher speed keeps its one smooth decel (closed-loop sim of 173 10:33: waiting there released -0.63 -> 0 at
+# 3.8 km/h). Closed-loop sim with the creep cut modelled: 14:05:19 5.9 -> 3.14-3.29 m, 14:05:51 5.9 -> 3.15-3.62 m,
+# 173 10:40 4.4 -> 3.3 m, crawl below 3 km/h 1.0-1.3 s; all other stops of routes 172-17a unchanged.
+LOW_V = 7.0 / 3.6           # m/s: creep-speed stop when it takes over below this ...
+LOW_RECENT_V = 9.0 / 3.6    # m/s: ... and the speed stayed below this over the last LOW_RECENT_T (queue creeping)
+LOW_RECENT_T = 3.0          # s
+WAIT_V = 6.0 / 3.6          # m/s: wait only below this (where a light brake surely cuts creep)
+B_LOW0 = 0.65               # m/s^2: delivered decel of a light brake below LOW_V before one is measured (a little firm on
+                            # purpose: braking later can still be firmed, braking too early cannot be eased)
+B_LOW_LIM = [0.3, 0.8]      # m/s^2
+B_LOW_T = 1.5               # s: learning filter
+LOW_LAT_T = 0.5             # s: request -> delivered decel (delay + Toyota onset + creep cut)
+CREEP_AIM = 3.30            # m: brake point aim (3.25 ended 14:05:19 at 2.85 m, 3.35 ended 173 10:40 at 3.56 m in the sim)
+COMMIT_MARGIN = 0.1         # m/s^2: firm beyond the light brake only when this much more decel is needed
+WAIT_REQ = [-0.18, 0.0]     # m/s^2: wait request range (start of the learned firmest wait request, lightest)
+WAIT_MIN_LIM = [-0.26, -0.10]
+WAIT_MIN_RATE = 0.3         # m/s^3: how fast the firmest wait request is searched
+WAIT_UP_A = 0.02            # m/s^2: still speeding up at the limit -> search firmer
+WAIT_LATCH_A = -0.08        # m/s^2: decelerating at the limit -> the brake came on: step back WAIT_BACK, stop searching
+WAIT_BACK = 0.03            # m/s^2
+WAIT_A = -0.03              # m/s^2: aEgo aimed at while waiting (keep the speed, never speed up)
+WAIT_K = 2.0                # 1/s: wait request change per (m/s^2) of aEgo error
 JUMP_D = 1.0               # m: a dRel step this large in one frame = a different / flickering lead
 LEAD_LOST_T = 0.3          # s
 
@@ -139,6 +175,9 @@ def decel_from_request(req: float, v_ego: float) -> float:
 
 class StopGapClose:
   def __init__(self):
+    self.b_low = B_LOW0             # learned over the drive
+    self.wait_min = WAIT_REQ[0]     # learned over the drive
+    self.v_hist = deque(maxlen=int(LOW_RECENT_T / DT_CTRL))
     self.reset()
 
   def reset(self):
@@ -153,6 +192,12 @@ class StopGapClose:
     self.v_f = None
     self.d_f = None
     self.a_f = None
+    self.creep_stop = False  # creep-speed stop (see LOW_V)
+    self.waiting = False
+    self.committed = False   # creep-speed stop: braked, and stays braked to the stop
+    self.wait_req = 0.0
+    self.wait_frozen = False
+    self.learn_t = 0.0
 
   def _hand_over(self, accel: float, v_ego: float) -> float:
     """Altis hand-over (HANDOVER_V): the shaped output blends into a LIGHTER plain request from 7 to 2 km/h, but only
@@ -176,11 +221,36 @@ class StopGapClose:
       self.hand = min(self.hand, self.out + HANDOVER_RATE * DT_CTRL)
     return self.hand
 
+  def _wait(self) -> float:
+    """creep-speed stop, before the brake point: the firmest request that only holds the speed (see LOW_V)"""
+    if not self.waiting:
+      self.waiting = True
+      self.wait_req = float(np.clip(self.out, self.wait_min, WAIT_REQ[1]))
+    at_limit = self.wait_req <= self.wait_min + 0.005
+    if at_limit and not self.wait_frozen:
+      if self.a_f > WAIT_UP_A:     # still speeding up: a little firmer is allowed
+        self.wait_min = max(self.wait_min - WAIT_MIN_RATE * DT_CTRL, WAIT_MIN_LIM[0])
+      elif self.a_f < WAIT_LATCH_A:  # the brake came on: step back, stop searching for this stop
+        self.wait_min = min(self.wait_min + WAIT_BACK, WAIT_MIN_LIM[1])
+        self.wait_frozen = True
+    self.wait_req = float(np.clip(self.wait_req - WAIT_K * (self.a_f - WAIT_A) * DT_CTRL, self.wait_min, WAIT_REQ[1]))
+    self.out = float(np.clip(self.wait_req, self.out - FIRM_RATE * DT_CTRL, self.out + RELEASE_RATE * DT_CTRL))
+    return self.out
+
+  def _learn_b_low(self, v_ego: float, a_ego: float):
+    """the decel this car delivers to a light brake at creep speed, for the next creep-speed stop"""
+    if 1.5 / 3.6 < v_ego < 6.0 / 3.6 and -0.4 < self.out < -0.18:
+      self.learn_t += DT_CTRL
+      if self.learn_t > 0.6:
+        self.b_low = float(np.clip(self.b_low + (-a_ego - self.b_low) * DT_CTRL / B_LOW_T, B_LOW_LIM[0], B_LOW_LIM[1]))
+
   def _hand_back(self):
     self.active, self.v_f, self.d_f, self.a_f = False, None, None, None
+    self.creep_stop = self.waiting = self.committed = False
     self.return_t = 0.0
 
   def update(self, accel: float, v_ego: float, a_ego: float, standstill: bool, lead, long_active: bool) -> float:
+    self.v_hist.append(v_ego)  # also while not engaged: the owner often creeps up by hand and engages
     if not ENABLED or not long_active or standstill:
       self.reset()
       return accel
@@ -196,16 +266,22 @@ class StopGapClose:
     if self.active:
       if self.lost_t > LEAD_LOST_T or jumped or (present and lead.vLead >= LEAD_V_MAX) or accel >= 0.0:
         self._hand_back()
-    elif present and lead.vLead < LEAD_V_MAX and not jumped and v_ego <= V_MAX and self.braking_t >= BRAKING_T and \
-         accel > HARD_ACCEL:
-      b = float(np.clip(min(-accel, -a_ego), B_MIN, np.interp(v_ego, B_HI_V, B_PRED_MAX_V)))
-      if d - v_ego ** 2 / (2.0 * b) > GAP_TRIGGER:
-        self.active = True
-        # re-taking over while still returning to the plain request: carry on from where the output is, no step
-        self.out = accel if self.out is None else self.out
-        # the firmest own decel is fixed at the speed it took over: dropping it with the speed would hand a stop it eased
-        # at 25 km/h back to a firmer plan at 11 km/h (open-loop replay of route 00000069)
-        self.b_max = float(np.interp(v_ego, B_HI_V, B_MAX_V))
+    else:
+      creep = v_ego < LOW_V and max(self.v_hist) < LOW_RECENT_V
+      if present and lead.vLead < LEAD_V_MAX and not jumped and v_ego <= V_MAX and accel > HARD_ACCEL and \
+         (self.braking_t >= BRAKING_T or (creep and accel < 0.0)):
+        b = float(np.clip(min(-accel, -a_ego), B_MIN, np.interp(v_ego, B_HI_V, B_PRED_MAX_V)))
+        lat = 0.0
+        if creep:  # the light brake will deliver b_low, after LOW_LAT_T
+          b, lat = max(b, self.b_low), v_ego * LOW_LAT_T
+        if d - v_ego ** 2 / (2.0 * b) - lat > GAP_TRIGGER:
+          self.active = True
+          self.creep_stop = creep
+          # re-taking over while still returning to the plain request: carry on from where the output is, no step
+          self.out = accel if self.out is None else self.out
+          # the firmest own decel is fixed at the speed it took over: dropping it with the speed would hand a stop it eased
+          # at 25 km/h back to a firmer plan at 11 km/h (open-loop replay of route 00000069)
+          self.b_max = float(np.interp(v_ego, B_HI_V, B_MAX_V))
 
     if self.active:
       self.v_f = v_ego if self.v_f is None else self.v_f + (v_ego - self.v_f) * DT_CTRL / V_FILTER_T
@@ -230,6 +306,19 @@ class StopGapClose:
       else:
         target = max(decel_request(b_far, v_ego), self.out - RELEASE_RATE * DT_CTRL)  # clearly too far even holding:
                                                     # ease slowly, only down to the edge of the hold band
+      if self.creep_stop and not self.committed and v_ego < WAIT_V:
+        # the delay includes the ramp from the present wait request to the light brake (FIRM_RATE)
+        lat_t = LOW_LAT_T + max(self.out + B_FLOOR, 0.0) / FIRM_RATE
+        if self.last_d - v_ego ** 2 / (2.0 * self.b_low) - v_ego * lat_t > CREEP_AIM:
+          return self._wait()
+        self.committed, self.waiting = True, False
+      if self.committed:
+        self._learn_b_low(v_ego, a_ego)
+        # a light brake already delivers b_low here: ask beyond it only when clearly needed (raw speed and distance - the
+        # filters lag while the brake comes on and over-firmed it in the sim; no decel feedback: the creep cut lags)
+        b_raw = v_ego ** 2 / (2.0 * max(self.last_d - CREEP_AIM, ROOM_MIN))
+        b_ask = B_FLOOR if b_raw <= self.b_low + COMMIT_MARGIN else b_raw - (self.b_low - B_FLOOR)
+        target = decel_request(max(b_ask, B_FLOOR), v_ego)  # braked to the stop, never released into creep
       b_max = self.b_max
       if b > b_max and accel < target:  # can no longer be done lightly and the plan brakes firmer: it takes over
         self._hand_back()
@@ -240,7 +329,7 @@ class StopGapClose:
         if v_ego > V_FLOOR:  # tncr: never a coast above 2 km/h
           target = min(target, max(accel, decel_request(B_FLOOR, v_ego)))
         self.out = float(np.clip(target, self.out - FIRM_RATE * DT_CTRL, self.out + RELEASE_RATE * DT_CTRL))
-        return self._hand_over(accel, v_ego)
+        return self.out if self.committed else self._hand_over(accel, v_ego)
 
     if self.out is not None:            # returning to the plain request after a hand-back
       self.return_t = self.return_t + DT_CTRL if accel < self.out else 0.0
