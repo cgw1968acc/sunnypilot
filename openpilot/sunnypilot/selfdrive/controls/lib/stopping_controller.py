@@ -160,6 +160,7 @@ class StoppingController:
   END_GAP_AIM = 3.35  # m
   END_GAP_B_MIN = 0.25  # m/s^2
   END_GAP_V = [4.5 / 3.6, 5.0 / 3.6]  # m/s
+  END_GAP_ROOM_FADE = [0.0, 0.5]  # m of room left to END_GAP_AIM: no lighter end at or inside the aim
 
   # Leaving the standstill hold (driver 2026-10-04, route 000000fa 14:43:32: "the brake release at launch is a jerk, as
   # if let go suddenly; make it linear and slow"). There the request went from the -2.0 hold (3960 N) to +0.7 in 0.5 s
@@ -259,6 +260,10 @@ class StoppingController:
     w = float(np.interp(v_ego, self.END_GAP_V, [1.0, 0.0]))
     if has_lead and lead_d is not None and lead_v is not None and w > 0.0:
       room = lead_d + max(lead_v, 0.0) ** 2 / (2.0 * self.END_NEED_LEAD_B) - self.END_GAP_AIM
+      # only while there is room left to the aim: at or inside it the line stays (route 0000017a 14:20:15, owner
+      # bookmark: at 3.0 m, room -0.35 was taken as 0.3 m, the request eased -0.44 -> -0.28 at 1 km/h, the creep torque
+      # came back (+0.35 m/s^2) and the car rolled 3.0 -> 2.5 m before a -0.84 re-brake)
+      w *= float(np.interp(room, self.END_GAP_ROOM_FADE, [0.0, 1.0]))
       need = v_ego ** 2 / (2.0 * max(room, 0.3))
       b_min = float(np.interp(v_ego, [0.0, 2.0 / 3.6], [-self.END_LO, self.END_GAP_B_MIN]))
       target += w * (max(target, -max(need, b_min)) - target)

@@ -100,6 +100,18 @@ class TestEndOfStop:
       _, out = sc.update(PID, PID, car, -0.6, out, -0.6, LIMITS, has_lead=True, lead_d=9.0, lead_v=0.0)
     assert abs(out - -StoppingController.END_GAP_B_MIN) < 1e-6
 
+  def test_end_is_not_eased_at_or_inside_the_aim(self):
+    # route 0000017a 14:20:15: 1 km/h at 3.0 m (inside the 3.35 m aim) - the end must stay on the line, not ease to
+    # -0.28 (that let the creep torque push the car on, 3.0 -> 2.5 m)
+    for d in (3.35, 3.0, 2.5):
+      sc = StoppingController(-2.0)
+      car = cs(1.0)
+      line = blend(sc, 1.0)
+      _, out = sc.update(PID, PID, car, -0.35, -0.46, -0.35, LIMITS, has_lead=True, lead_d=d, lead_v=0.0)
+      for _ in range(100):
+        _, out = sc.update(PID, PID, car, -0.35, out, -0.35, LIMITS, has_lead=True, lead_d=d, lead_v=0.0)
+      assert abs(out - line) < 1e-6, (d, out, line)
+
   def test_entry_is_rate_limited(self):
     sc = StoppingController(-2.0)
     light = END_HI + 0.2
